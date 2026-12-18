@@ -1,0 +1,142 @@
+name: Build AstroKernel with KernelSU >= 32513
+
+# 两种触发方式：
+#   1) 推送/修改 .github/workflows/** 时自动运行（本文件被提交的那一刻就会开跑）
+#   2) Actions 页面手动 Run workflow
+# 构建成功后自动把刷机包发布到仓库 Releases 页，去那里下载 zip 即可。
+# 注意：fork 仓库需要在 Actions 页点一次 "I understand my workflows, go ahead and enable them"。
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "设备代号：S20 G9810 = x1q / S20+ = y2q / S20U = z3q"
+        required: false
+        default: "x1q"
+      ksu_ref:
+        description: "KernelSU 源码 commit（默认 ae81a61 = KSU_VERSION 32651）"
+        required: false
+        default: "ae81a610ef8c481b9a73e48a962f8eee910b619e"
+      localversion:
+        description: "必须和现内核一致，否则 vendor 模块不加载"
+        required: false
+        default: "-AstroKernel-g7f1b0a81c99e"
+  push:
+    branches: [sm8250]
+    paths: [".github/workflows/**"]
+
+permissions:
+  contents: write
+
+env:
+  DEVICE: ${{ inputs.device || 'x1q' }}
+  KSU_REF: ${{ inputs.ksu_ref || 'ae81a610ef8c481b9a73e48a962f8eee910b619e' }}
+  LV: ${{ inputs.localversion || '-AstroKernel-g7f1b0a81c99e' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout kernel source (ROM 对应的内核 commit)
+        uses: actions/checkout@v4
+        with:
+          ref: 7f1b0a81c99e21d33c6b47214ea7425ebcbbcae5
+          fetch-depth: 1
+          submodules: false
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu python3 zip \
+            curl xz-utils llvm lld dwarves git unzip wget zstd gh
+
+      - name: Fetch prebuilt clang (NDK r29)
+        run: |
+          wget -q -O llvm.tar.zst https://github.com/Ylarod/setup-ndk-clang/releases/download/prebuilt/clang-linux-x86-ndk-r29-r563880c.tar.zst
+          mkdir -p llvm-21
+          tar -I unzstd -xf llvm.tar.zst -C llvm-21
+          rm -f llvm.tar.zst
+          ./llvm-21/bin/clang --version | head -2
+
+      - name: Swap in newer KernelSU
+        run: |
+          git clone https://github.com/RexxSU/KernelSU KernelSU-src
+          cd KernelSU-src
+          git checkout "$KSU_REF"
+          echo "--- KernelSU HEAD ---"
+          git log -1 --oneline
+          cd ..
+          rm -rf drivers/kernelsu
+          ln -s ../KernelSU-src/kernel drivers/kernelsu
+          echo "--- KSU_VERSION ---"
+          grep -n 'DKSU_VERSION' drivers/kernelsu/Makefile | head -3
+          echo "--- kbuild / kconfig hooks ---"
+          grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
+
+      - name: Enable newer KSU config flags
+        run: |
+          cat > arch/arm64/configs/ksu.config <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          CONFIG_KSU_FEATURE_SULOG=y
+          CONFIG_KSU_FEATURE_ADBROOT=y
+          CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=y
+          CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y
+          CONFIG_KSU_HEURISTIC_IN_TREE_BUILD=y
+          # CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set
+          # CONFIG_KSU_DEBUG is not set
+          # CONFIG_KSU_NOPRINTK is not set
+          EOF
+          cat arch/arm64/configs/ksu.config
+
+      - name: Force localversion and build
+        run: |
+          python3 - <<'PY'
+          import os
+          p = 'build_astro.sh'
+          s = open(p, encoding='utf-8').read()
+          lv = os.environ['LV']
+          old = 'CONFIG_LOCALVERSION=\\"-AstroKernel\\"'
+          assert old in s, 'localversion anchor not found in build_astro.sh'
+          s = s.replace(old, 'CONFIG_LOCALVERSION=\\"%s\\"' % lv)
+          anchor = 'make $BUILD_VAR temp_defconfig'
+          assert anchor in s, 'make anchor not found'
+          s = s.replace(anchor, 'echo "# CONFIG_LOCALVERSION_AUTO is not set" >> arch/arm64/configs/temp_defconfig\n' + anchor)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('patched build_astro.sh')
+          PY
+          grep -n 'CONFIG_LOCALVERSION' build_astro.sh
+          chmod +x build_astro.sh
+          ./build_astro.sh "$DEVICE"
+
+      - name: Verify kernel release string
+        run: |
+          REL=$(cat out/include/config/kernel.release)
+          echo "built kernel release: $REL"
+          echo "expected            : 4.19.325$LV"
+          grep -E 'CONFIG_MODVERSIONS|CONFIG_LOCALVERSION' out/.config || true
+          if [ "$REL" != "4.19.325$LV" ]; then
+            echo "::error::版本串不一致，vendor 模块会加载失败，请检查 localversion"
+            exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AstroKernel-${{ env.DEVICE }}-ksu
+          path: AstroKernel-*.zip
+          if-no-files-found: error
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ksu32651-${DEVICE}-$(date +%Y%m%d%H%M)"
+          gh release create "$TAG" AstroKernel-*.zip \
+            --title "AstroKernel ${DEVICE} - KernelSU 32651" \
+            --notes "内核 4.19.325${LV}，KernelSU 驱动 32651（管理器 >= v3.2.x 门槛 32513 可用）。TWRP 刷入，先备份 Boot。"
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG"
