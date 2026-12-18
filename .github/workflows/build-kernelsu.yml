@@ -107,6 +107,10 @@ jobs:
           anchor = 'make $BUILD_VAR temp_defconfig'
           assert anchor in s, 'make anchor not found'
           s = s.replace(anchor, 'echo "# CONFIG_LOCALVERSION_AUTO is not set" >> arch/arm64/configs/temp_defconfig\n' + anchor)
+          # scripts/setlocalversion appends a '+' for non-clean git trees unless
+          # an empty .scmversion exists. Original ROM release string has no '+',
+          # so create it to keep vermagic identical (else vendor modules fail).
+          open('.scmversion', 'w').close()
           open(p, 'w', encoding='utf-8').write(s)
           print('patched build_astro.sh')
           PY
