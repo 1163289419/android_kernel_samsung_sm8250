@@ -65,6 +65,7 @@ jobs:
         run: |
           git clone https://github.com/RexxSU/KernelSU KernelSU-src
           cd KernelSU-src
+          git fetch origin "$KSU_REF"
           git checkout "$KSU_REF"
           echo "--- KernelSU HEAD ---"
           git log -1 --oneline
