@@ -1,0 +1,16 @@
+name: TEST ksu checkout
+on:
+  workflow_dispatch:
+jobs:
+  t:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: clone + fetch + checkout
+        run: |
+          set -x
+          git clone https://github.com/RexxSU/KernelSU KernelSU-src
+          cd KernelSU-src
+          git fetch origin ae81a610ef8c481b9a73e48a962f8eee910b619e || echo "FETCH_FAILED"
+          git checkout ae81a610ef8c481b9a73e48a962f8eee910b619e && echo "CHECKOUT_OK" || echo "CHECKOUT_FAILED"
+          git log -1 --oneline || true
+          grep -n DKSU_VERSION kernel/Makefile | head -2 || true
