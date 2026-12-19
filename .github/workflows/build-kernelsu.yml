@@ -61,48 +61,81 @@ jobs:
           rm -f llvm.tar.zst
           ./llvm-21/bin/clang --version | head -2
 
-      - name: Swap in newer KernelSU
+      - name: Patch in-tree KernelSU (keep original driver, bump version + UAPI)
         run: |
-          git clone https://github.com/RexxSU/KernelSU KernelSU-src
-          cd KernelSU-src
-          git fetch origin "$KSU_REF"
-          git checkout "$KSU_REF"
-          echo "--- KernelSU HEAD ---"
-          git log -1 --oneline
-          cd ..
-          rm -rf drivers/kernelsu
-          ln -s ../KernelSU-src/kernel drivers/kernelsu
-          echo "--- KSU_VERSION ---"
-          grep -n 'DKSU_VERSION' drivers/kernelsu/Makefile | head -3
-          # Bump UAPI 4 -> 7 so the kernel driver matches official tiann v3.3.2
-          # manager (UAPI 7). ksu_get_info_cmd layout is identical across
-          # UAPI4/UAPI7; UAPI7 only adds new structs, so this is ABI-safe.
-          # Without this, manager reports "unsupported" (no UAPI=4 APK exists).
+          # 不替换 KSU 源码本体：原厂内核树的 fs/exec.c、security/selinux/avc.c
+          # 针对自带 KSU 驱动打了 hook 补丁（extern ksu_handle_* 等），换新驱动会
+          # 因符号不匹配导致链接失败（ld.lld: undefined symbol: ksu_handle_execveat...）。
+          # 因此保留原厂驱动，只做三处确定性修改：
+          #   1) KSU_VERSION 32493 -> 32651（过管理器版本门槛）
+          #   2) ksu_get_info_cmd 补 uapi_version 字段
+          #   3) do_get_info 填 uapi_version = 7（配官方 v3.3.2，消除"内核需要更新"）
+          MK="drivers/kernelsu/Makefile"
+          grep -n 'DKSU_VERSION' "$MK"
+          sed -i 's/-DKSU_VERSION=32493/-DKSU_VERSION=32651/' "$MK"
+          grep -n 'DKSU_VERSION' "$MK"
+
           UAPI_H="drivers/kernelsu/include/uapi/supercall.h"
+          echo "--- before: ksu_get_info_cmd ---"
+          sed -n '/struct ksu_get_info_cmd {/,/};/p' "$UAPI_H"
+          # 在 features 字段后加 uapi_version（第4个 u32）
+          python3 - <<'PY'
+          import re
+          p='drivers/kernelsu/include/uapi/supercall.h'
+          s=open(p,encoding='utf-8').read()
+          # add uapi_version right after the features line inside ksu_get_info_cmd
+          pat=re.compile(r'(struct ksu_get_info_cmd \{.*?__u32 features;[^\n]*\n)(\};)', re.S)
+          m=pat.search(s)
+          assert m, 'ksu_get_info_cmd anchor not found'
+          s=pat.sub(r'\1\t__u32 uapi_version; /* Output: KERNEL_SU_UAPI_VERSION */\n\2', s, count=1)
+          # define KERNEL_SU_UAPI_VERSION 7 if not already defined
+          if '#define KERNEL_SU_UAPI_VERSION' not in s:
+              s='#define KERNEL_SU_UAPI_VERSION 7\n'+s
+          open(p,'w',encoding='utf-8').write(s)
+          assert '#define KERNEL_SU_UAPI_VERSION 7' in s, 'uapi define failed'
+          print('patched supercall.h, uapi define OK')
+          PY
+          echo "--- after: ksu_get_info_cmd ---"
+          sed -n '/struct ksu_get_info_cmd {/,/};/p' "$UAPI_H"
           grep -n 'KERNEL_SU_UAPI_VERSION' "$UAPI_H"
-          sed -i 's/#define KERNEL_SU_UAPI_VERSION 4/#define KERNEL_SU_UAPI_VERSION 7/' "$UAPI_H"
-          grep -n 'KERNEL_SU_UAPI_VERSION' "$UAPI_H"
-          echo "--- kbuild / kconfig hooks ---"
+
+          DISP="drivers/kernelsu/supercall/dispatch.c"
+          grep -n 'cmd.features' "$DISP" | head -3
+          # do_get_info 里在 cmd.features 后填 uapi_version
+          python3 - <<'PY'
+          import re
+          p='drivers/kernelsu/supercall/dispatch.c'
+          s=open(p,encoding='utf-8').read()
+          # inside do_get_info: add uapi_version assignment right after cmd.features
+          pat=re.compile(r'(static int do_get_info\(void __user \*arg\).*?cmd\.features = KSU_FEATURE_MAX;\n)', re.S)
+          m=pat.search(s)
+          assert m, 'do_get_info anchor not found'
+          s=pat.sub(r'\1\tcmd.uapi_version = KERNEL_SU_UAPI_VERSION;\n', s, count=1)
+          open(p,'w',encoding='utf-8').write(s)
+          print('patched dispatch.c')
+          PY
+          grep -n 'uapi_version' "$DISP"
+
+          echo "--- kbuild / kconfig hooks (sanity) ---"
           grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
 
-      - name: Enable newer KSU config flags
+      - name: Enable KSU config flags (original driver options + newline fix)
         run: |
           # 前置空行：上游 x1q.config 末尾无换行符，若不加这一行，
           # 拼接后 CONFIG_KSU=y 会粘到上一行末尾变成无效配置而被整体丢弃，
           # 导致 CONFIG_KSU is not set（驱动不编译 → 管理器一律显示"不支持"）
           cat > arch/arm64/configs/ksu.config <<'EOF'
 
+          #
+          # KernelSU (original in-tree driver options)
+          #
           CONFIG_KSU=y
-          CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y
-          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          # CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set
           CONFIG_KSU_FEATURE_SULOG=y
           CONFIG_KSU_FEATURE_ADBROOT=y
-          CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=y
-          CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y
-          CONFIG_KSU_HEURISTIC_IN_TREE_BUILD=y
-          # CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set
           # CONFIG_KSU_DEBUG is not set
-          # CONFIG_KSU_NOPRINTK is not set
+          CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
           EOF
           cat arch/arm64/configs/ksu.config
 
