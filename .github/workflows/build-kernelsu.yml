@@ -87,7 +87,11 @@ jobs:
 
       - name: Enable newer KSU config flags
         run: |
+          # 前置空行：上游 x1q.config 末尾无换行符，若不加这一行，
+          # 拼接后 CONFIG_KSU=y 会粘到上一行末尾变成无效配置而被整体丢弃，
+          # 导致 CONFIG_KSU is not set（驱动不编译 → 管理器一律显示"不支持"）
           cat > arch/arm64/configs/ksu.config <<'EOF'
+
           CONFIG_KSU=y
           CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y
           CONFIG_KSU_LSM_SECURITY_HOOKS=y
@@ -126,7 +130,7 @@ jobs:
           chmod +x build_astro.sh
           ./build_astro.sh "$DEVICE"
 
-      - name: Verify kernel release string
+      - name: Verify kernel release string AND KSU driver
         run: |
           REL=$(cat out/include/config/kernel.release)
           echo "built kernel release: $REL"
@@ -136,6 +140,14 @@ jobs:
             echo "::error::版本串不一致，vendor 模块会加载失败，请检查 localversion"
             exit 1
           fi
+          # 硬校验：KSU 驱动必须真的编进 .config，否则管理器必然显示"不支持"
+          echo "--- KSU config in built .config ---"
+          grep -n 'CONFIG_KSU' out/.config || true
+          if ! grep -q '^CONFIG_KSU=y' out/.config; then
+            echo "::error::CONFIG_KSU 未启用！KSU 驱动没编进内核，管理器会显示不支持"
+            exit 1
+          fi
+          echo "OK: CONFIG_KSU=y 已确认编译进内核"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
