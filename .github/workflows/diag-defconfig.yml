@@ -1,0 +1,71 @@
+name: DIAG defconfig KSU
+on:
+  workflow_dispatch:
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7f1b0a81c99e21d33c6b47214ea7425ebcbbcae5
+          fetch-depth: 1
+
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential bc bison flex libssl-dev gcc-aarch64-linux-gnu
+
+      - name: diagnose
+        run: |
+          set -x
+          git clone -q https://github.com/RexxSU/KernelSU KernelSU-src
+          cd KernelSU-src
+          git fetch -q origin ae81a610ef8c481b9a73e48a962f8eee910b619e
+          git checkout -q ae81a610ef8c481b9a73e48a962f8eee910b619e
+          cd ..
+          rm -rf drivers/kernelsu
+          ln -s ../KernelSU-src/kernel drivers/kernelsu
+
+          echo "=== source check ==="
+          grep -n "kernelsu" drivers/Kconfig drivers/Makefile
+          ls -la drivers/kernelsu/Kconfig drivers/kernelsu/Makefile
+
+          echo "=== KSU Kconfig definition ==="
+          grep -n -A6 "^config KSU$" drivers/kernelsu/Kconfig
+
+          cat > arch/arm64/configs/ksu.config <<'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          CONFIG_KSU_FEATURE_SULOG=y
+          CONFIG_KSU_FEATURE_ADBROOT=y
+          CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=y
+          CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y
+          CONFIG_KSU_HEURISTIC_IN_TREE_BUILD=y
+          # CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set
+          # CONFIG_KSU_DEBUG is not set
+          # CONFIG_KSU_NOPRINTK is not set
+          EOF
+
+          cat arch/arm64/configs/vendor/kona-sec-perf_defconfig \
+              arch/arm64/configs/vendor/samsung/x1q.config \
+              arch/arm64/configs/ksu.config > arch/arm64/configs/temp_defconfig
+          echo "# CONFIG_LOCALVERSION_AUTO is not set" >> arch/arm64/configs/temp_defconfig
+
+          echo "=== CONFIG_KSU in temp_defconfig ==="
+          grep -n "CONFIG_KSU" arch/arm64/configs/temp_defconfig || echo "NOT IN temp_defconfig"
+          echo "=== temp_defconfig tail 20 ==="
+          tail -20 arch/arm64/configs/temp_defconfig
+
+          export ARCH=arm64
+          make -C . O=out ARCH=arm64 temp_defconfig 2>&1 | tail -30
+
+          echo "=== RESULT: CONFIG_KSU in out/.config ==="
+          grep -n "CONFIG_KSU" out/.config || echo "KSU_MISSING"
+          echo "=== SELINUX / SECCOMP in out/.config ==="
+          grep -nE "SECURITY_SELINUX|SECCOMP" out/.config | head -10
+
+          echo "=== FIX TEST: scripts/config enable KSU + olddefconfig ==="
+          ./scripts/config --file out/.config --enable KSU
+          make -C . O=out ARCH=arm64 olddefconfig 2>&1 | tail -10
+          grep -n "CONFIG_KSU" out/.config || echo "KSU_STILL_MISSING_AFTER_FIX"
