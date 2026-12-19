@@ -74,6 +74,14 @@ jobs:
           ln -s ../KernelSU-src/kernel drivers/kernelsu
           echo "--- KSU_VERSION ---"
           grep -n 'DKSU_VERSION' drivers/kernelsu/Makefile | head -3
+          # Bump UAPI 4 -> 7 so the kernel driver matches official tiann v3.3.2
+          # manager (UAPI 7). ksu_get_info_cmd layout is identical across
+          # UAPI4/UAPI7; UAPI7 only adds new structs, so this is ABI-safe.
+          # Without this, manager reports "unsupported" (no UAPI=4 APK exists).
+          UAPI_H="drivers/kernelsu/include/uapi/supercall.h"
+          grep -n 'KERNEL_SU_UAPI_VERSION' "$UAPI_H"
+          sed -i 's/#define KERNEL_SU_UAPI_VERSION 4/#define KERNEL_SU_UAPI_VERSION 7/' "$UAPI_H"
+          grep -n 'KERNEL_SU_UAPI_VERSION' "$UAPI_H"
           echo "--- kbuild / kconfig hooks ---"
           grep -n 'kernelsu' drivers/Makefile drivers/Kconfig
 
