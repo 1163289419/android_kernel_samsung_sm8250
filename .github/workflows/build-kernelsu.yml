@@ -13,10 +13,6 @@ on:
         description: "设备代号：S20 G9810 = x1q / S20+ = y2q / S20U = z3q"
         required: false
         default: "x1q"
-      ksu_ref:
-        description: "KernelSU 源码 commit（默认 ae81a61 = KSU_VERSION 32651）"
-        required: false
-        default: "ae81a610ef8c481b9a73e48a962f8eee910b619e"
       localversion:
         description: "必须和现内核一致，否则 vendor 模块不加载"
         required: false
@@ -30,8 +26,8 @@ permissions:
 
 env:
   DEVICE: ${{ inputs.device || 'x1q' }}
-  KSU_REF: ${{ inputs.ksu_ref || 'ae81a610ef8c481b9a73e48a962f8eee910b619e' }}
   LV: ${{ inputs.localversion || '-AstroKernel-g7f1b0a81c99e' }}
+  KSU_VER: "32767"
 
 jobs:
   build:
@@ -61,58 +57,65 @@ jobs:
           rm -f llvm.tar.zst
           ./llvm-21/bin/clang --version | head -2
 
-      - name: Patch in-tree KernelSU (keep original driver, bump version + UAPI)
+      - name: Patch in-tree KernelSU (version 32767 + UAPI7 + matching GET_INFO ioctl)
         run: |
           # 不替换 KSU 源码本体：原厂内核树的 fs/exec.c、security/selinux/avc.c
           # 针对自带 KSU 驱动打了 hook 补丁（extern ksu_handle_* 等），换新驱动会
           # 因符号不匹配导致链接失败（ld.lld: undefined symbol: ksu_handle_execveat...）。
-          # 因此保留原厂驱动，只做三处确定性修改：
-          #   1) KSU_VERSION 32493 -> 32651（过管理器版本门槛）
-          #   2) ksu_get_info_cmd 补 uapi_version 字段
-          #   3) do_get_info 填 uapi_version = 7（配官方 v3.3.2，消除"内核需要更新"）
+          # 因此保留原厂驱动，做四处确定性修改：
+          #   1) KSU_VERSION 32493 -> 32767（与官方 v3.3.2 管理器版本码一致）
+          #   2) ksu_get_info_cmd 补第4字段 uapi_version（对齐官方16字节结构）
+          #   3) do_get_info 填 uapi_version = 7
+          #   4) 关键: KSU_IOCTL_GET_INFO 命令号 size 0 -> sizeof(struct)=16
+          #      原厂 _IOC(READ,'K',2,0)=0x80004b02, 官方 _IOR('K',2,16bytes)=0x80104b02
+          #      管理器发 0x80104b02, 原厂内核不认 -> fallback legacy -> uapi_version 被清零=0
+          #      -> 管理器判定 managerUAPI(7)>kernelUAPI(0) -> "需要更新内核"红条
           MK="drivers/kernelsu/Makefile"
           grep -n 'DKSU_VERSION' "$MK"
-          sed -i 's/-DKSU_VERSION=32493/-DKSU_VERSION=32651/' "$MK"
+          sed -i "s/-DKSU_VERSION=32493/-DKSU_VERSION=${KSU_VER}/" "$MK"
           grep -n 'DKSU_VERSION' "$MK"
 
           UAPI_H="drivers/kernelsu/include/uapi/supercall.h"
-          echo "--- before: ksu_get_info_cmd ---"
+          echo "--- before: ksu_get_info_cmd / GET_INFO ---"
           sed -n '/struct ksu_get_info_cmd {/,/};/p' "$UAPI_H"
-          # 在 features 字段后加 uapi_version（第4个 u32）
+          grep -n 'KSU_IOCTL_GET_INFO' "$UAPI_H"
           python3 - <<'PY'
           import re
           p='drivers/kernelsu/include/uapi/supercall.h'
           s=open(p,encoding='utf-8').read()
-          # add uapi_version right after the features line inside ksu_get_info_cmd
+          # 1) 在 features 字段后加 uapi_version（第4个 u32，共16字节）
           pat=re.compile(r'(struct ksu_get_info_cmd \{.*?__u32 features;[^\n]*\n)(\};)', re.S)
           m=pat.search(s)
-          assert m, 'ksu_get_info_cmd anchor not found'
+          assert m, 'ANCHOR FAIL: ksu_get_info_cmd'
           s=pat.sub(r'\1\t__u32 uapi_version; /* Output: KERNEL_SU_UAPI_VERSION */\n\2', s, count=1)
-          # define KERNEL_SU_UAPI_VERSION 7 if not already defined
+          # 2) 定义 KERNEL_SU_UAPI_VERSION 7
           if '#define KERNEL_SU_UAPI_VERSION' not in s:
               s='#define KERNEL_SU_UAPI_VERSION 7\n'+s
-          open(p,'w',encoding='utf-8').write(s)
           assert '#define KERNEL_SU_UAPI_VERSION 7' in s, 'uapi define failed'
-          print('patched supercall.h, uapi define OK')
+          # 3) 关键: 修 GET_INFO 命令号，size 0 -> sizeof(struct ksu_get_info_cmd)
+          old="#define KSU_IOCTL_GET_INFO _IOC(_IOC_READ, 'K', 2, 0)"
+          new="#define KSU_IOCTL_GET_INFO _IOR('K', 2, struct ksu_get_info_cmd)"
+          assert old in s, 'ANCHOR FAIL: GET_INFO ioctl macro'
+          s=s.replace(old,new,1)
+          open(p,'w',encoding='utf-8').write(s)
+          print('patched supercall.h: uapi_version + UAPI7 + GET_INFO ioctl OK')
           PY
-          echo "--- after: ksu_get_info_cmd ---"
+          echo "--- after: ksu_get_info_cmd / GET_INFO ---"
           sed -n '/struct ksu_get_info_cmd {/,/};/p' "$UAPI_H"
-          grep -n 'KERNEL_SU_UAPI_VERSION' "$UAPI_H"
+          grep -n 'KERNEL_SU_UAPI_VERSION\|KSU_IOCTL_GET_INFO' "$UAPI_H"
 
           DISP="drivers/kernelsu/supercall/dispatch.c"
           grep -n 'cmd.features' "$DISP" | head -3
-          # do_get_info 里在 cmd.features 后填 uapi_version
           python3 - <<'PY'
           import re
           p='drivers/kernelsu/supercall/dispatch.c'
           s=open(p,encoding='utf-8').read()
-          # inside do_get_info: add uapi_version assignment right after cmd.features
           pat=re.compile(r'(static int do_get_info\(void __user \*arg\).*?cmd\.features = KSU_FEATURE_MAX;\n)', re.S)
           m=pat.search(s)
-          assert m, 'do_get_info anchor not found'
+          assert m, 'ANCHOR FAIL: do_get_info'
           s=pat.sub(r'\1\tcmd.uapi_version = KERNEL_SU_UAPI_VERSION;\n', s, count=1)
           open(p,'w',encoding='utf-8').write(s)
-          print('patched dispatch.c')
+          print('patched dispatch.c: do_get_info uapi_version OK')
           PY
           grep -n 'uapi_version' "$DISP"
 
@@ -181,6 +184,18 @@ jobs:
             exit 1
           fi
           echo "OK: CONFIG_KSU=y 已确认编译进内核"
+          # 硬校验：KSU 版本码 + UAPI7 + GET_INFO 命令号必须全部就位
+          grep -n 'DKSU_VERSION' drivers/kernelsu/Makefile
+          if ! grep -q "DKSU_VERSION=${KSU_VER}" drivers/kernelsu/Makefile; then
+            echo "::error::KSU_VERSION 未升到 ${KSU_VER}"
+            exit 1
+          fi
+          grep -n 'KERNEL_SU_UAPI_VERSION\|uapi_version' drivers/kernelsu/include/uapi/supercall.h drivers/kernelsu/supercall/dispatch.c
+          if ! grep -q "_IOR('K', 2, struct ksu_get_info_cmd)" drivers/kernelsu/include/uapi/supercall.h; then
+            echo "::error::GET_INFO ioctl 命令号未修正，管理器仍会读到 uapi=0"
+            exit 1
+          fi
+          echo "OK: KSU ${KSU_VER} + UAPI7 + GET_INFO ioctl 已全部就位"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -193,8 +208,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="ksu32651-${DEVICE}-$(date +%Y%m%d%H%M)"
+          TAG="ksu${KSU_VER}-${DEVICE}-$(date +%Y%m%d%H%M)"
           gh release create "$TAG" AstroKernel-*.zip \
-            --title "AstroKernel ${DEVICE} - KernelSU 32651" \
-            --notes "内核 4.19.325${LV}，KernelSU 驱动 32651（管理器 >= v3.2.x 门槛 32513 可用）。TWRP 刷入，先备份 Boot。"
+            --title "AstroKernel ${DEVICE} - KernelSU ${KSU_VER} (UAPI7)" \
+            --notes "内核 4.19.325${LV}，KernelSU 版本码 ${KSU_VER}，UAPI7，GET_INFO ioctl 命令号已对齐官方 v3.3.2，消除'需要更新内核'提示。TWRP 刷入，先备份 Boot。"
           echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG"
